@@ -2,6 +2,7 @@
 import os
 import re
 import json
+import base64
 import logging
 from io import BytesIO
 from urllib.parse import urlparse
@@ -18,7 +19,9 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO)
+
 TOKEN = os.getenv("BOT_TOKEN")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"
@@ -160,6 +163,7 @@ def find_photo_area(image):
     return image.crop((0, top, width, bottom))
 
 
+# СТАРАЯ ОБРЕЗКА — ОСТАВЛЕНА БЕЗ ИЗМЕНЕНИЙ
 def process_image(data):
     image = Image.open(BytesIO(data))
     image = ImageOps.exif_transpose(image).convert("RGB")
@@ -168,7 +172,6 @@ def process_image(data):
 
     width, height = image.size
 
-    # Немного подрезаем правый и нижний края
     crop_right = int(width * 0.04)
     crop_bottom = int(height * 0.09)
 
@@ -187,9 +190,77 @@ def process_image(data):
     return output
 
 
+# НОВАЯ AI-ФУНКЦИЯ: ЗАМЕНА ФОНА
+def change_background(data):
+    if not OPENAI_API_KEY:
+        raise Exception("Не задан OPENAI_API_KEY в Railway Variables.")
+
+    prompt = (
+        "Replace only the background with a clean, light professional "
+        "studio photography background. Use a seamless off-white or "
+        "very light gray backdrop, soft diffused studio lighting and "
+        "a subtle natural contact shadow. Preserve the exact original "
+        "product: its shape, proportions, color, material, texture, "
+        "logos, labels, stitching and every small detail. Do not redesign, "
+        "retouch, recolor, deform, add or remove anything from the product. "
+        "Keep the entire product visible and in the same position. "
+        "Photorealistic professional product photography. No added text."
+    )
+
+    response = requests.post(
+        "https://api.openai.com/v1/images/edits",
+        headers={
+            "Authorization": f"Bearer {OPENAI_API_KEY}"
+        },
+        files={
+            "image": ("photo.jpg", data, "image/jpeg")
+        },
+        data={
+            "model": "gpt-image-2.5-sunburst",
+            "prompt": prompt,
+            "size": "auto",
+            "quality": "medium"
+        },
+        timeout=180
+    )
+
+    if not response.ok:
+        try:
+            error_text = response.json().get("error", {}).get("message", "")
+        except Exception:
+            error_text = response.text[:500]
+
+        raise Exception(
+            f"Ошибка OpenAI API ({response.status_code}): {error_text}"
+        )
+
+    result = response.json()
+    image_base64 = result["data"][0]["b64_json"]
+    image_bytes = base64.b64decode(image_base64)
+
+    output = BytesIO(image_bytes)
+    output.name = "studio_background.png"
+    output.seek(0)
+
+    return output
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Пришли ссылку на объявление Авито или скриншот с фотографией."
+        "Привет! Я умею:\n\n"
+        "1. Обрезать фотографии — просто отправь фото.\n"
+        "2. Менять фон через ИИ — отправь команду /background, "
+        "а затем фотографию.\n"
+        "3. Обрабатывать ссылки на Авито."
+    )
+
+
+async def background_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["awaiting_background"] = True
+
+    await update.message.reply_text(
+        "Отправь фотографию товара. "
+        "Я заменю фон на светлый студийный через ИИ."
     )
 
 
@@ -205,13 +276,33 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         buffer = BytesIO()
         await file.download_to_memory(buffer)
+        data = buffer.getvalue()
 
-        await send_processed(update, buffer.getvalue())
+        if context.user_data.get("awaiting_background"):
+            context.user_data["awaiting_background"] = False
+
+            status = await update.message.reply_text(
+                "ИИ меняет фон. Это может занять некоторое время..."
+            )
+
+            processed = change_background(data)
+
+            await update.message.reply_photo(
+                photo=processed,
+                caption="Готово! Фон заменён на студийный."
+            )
+
+            await status.delete()
+
+        else:
+            await send_processed(update, data)
 
     except Exception as error:
-        logging.exception(error)
+        logging.exception("Ошибка обработки фотографии")
+        context.user_data["awaiting_background"] = False
+
         await update.message.reply_text(
-            "Не получилось обработать фотографию."
+            f"Не получилось обработать фотографию:\n{str(error)[:800]}"
         )
 
 
@@ -277,6 +368,7 @@ def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("background", background_command))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
