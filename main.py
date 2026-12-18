@@ -1,3 +1,4 @@
+
 import os
 import re
 import json
@@ -29,100 +30,73 @@ AVITO_PATTERN = re.compile(
 )
 
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
-        "Mobile/15E148 Safari/604.1"
-    ),
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
     "Accept-Language": "ru-RU,ru;q=0.9",
 }
 
 
-def is_avito_url(url):
-    host = (urlparse(url).hostname or "").lower()
-    return host == "avito.ru" or host.endswith(".avito.ru")
-
-
-def extract_images(data):
-    images = []
-
-    if isinstance(data, str):
-        images.append(data)
-
-    elif isinstance(data, list):
-        for item in data:
-            images.extend(extract_images(item))
-
-    elif isinstance(data, dict):
-        for key, value in data.items():
-            if key.lower() == "image":
-                images.extend(extract_images(value))
-            elif isinstance(value, (dict, list)):
-                images.extend(extract_images(value))
-
-    return images
-
-
-def get_avito_images(url):
-    if not is_avito_url(url):
-        return []
-
-    response = requests.get(
-        url,
-        headers=HEADERS,
-        timeout=25
-    )
+def get_images(url):
+    response = requests.get(url, headers=HEADERS, timeout=25)
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
     images = []
 
-    # Ищем фотографии в метатегах
     for tag in soup.find_all("meta"):
         if tag.get("property") == "og:image":
             images.append(tag.get("content", ""))
 
-        if tag.get("name") == "twitter:image":
+        elif tag.get("name") == "twitter:image":
             images.append(tag.get("content", ""))
 
-    # Ищем фотографии в JSON-LD
     for script in soup.find_all(
-        "script",
-        type="application/ld+json"
+        "script", type="application/ld+json"
     ):
         try:
             data = json.loads(script.string or script.get_text())
-            images.extend(extract_images(data))
-        except (json.JSONDecodeError, TypeError):
+
+            def scan(obj):
+                if isinstance(obj, dict):
+                    for key, value in obj.items():
+                        if key.lower() == "image":
+                            if isinstance(value, str):
+                                images.append(value)
+                            else:
+                                scan(value)
+                        elif isinstance(value, (dict, list)):
+                            scan(value)
+
+                elif isinstance(obj, list):
+                    for item in obj:
+                        scan(item)
+
+            scan(data)
+
+        except Exception:
             continue
 
-    # Очищаем и проверяем ссылки
     result = []
 
-    for image_url in images:
-        if not isinstance(image_url, str):
+    for image in images:
+        if not isinstance(image, str):
             continue
 
-        image_url = image_url.strip()
+        image = image.strip()
 
-        if image_url.startswith("//"):
-            image_url = "https:" + image_url
+        if image.startswith("//"):
+            image = "https:" + image
 
-        parsed = urlparse(image_url)
-        host = (parsed.hostname or "").lower()
+        host = (urlparse(image).hostname or "").lower()
 
-        allowed = (
-            host == "avito.ru"
-            or host.endswith(".avito.ru")
-            or host == "avito.st"
-            or host.endswith(".avito.st")
-        )
-
-        if parsed.scheme != "https" or not allowed:
-            continue
-
-        if image_url not in result:
-            result.append(image_url)
+        if (
+            image.startswith("https://")
+            and (
+                host.endswith("avito.ru")
+                or host.endswith("avito.st")
+            )
+            and image not in result
+        ):
+            result.append(image)
 
     return result[:10]
 
@@ -131,130 +105,97 @@ def download_image(url):
     response = requests.get(
         url,
         headers=HEADERS,
-        timeout=20,
-        stream=True
+        timeout=20
     )
+
     response.raise_for_status()
-
-    final_host = (urlparse(response.url).hostname or "").lower()
-
-    if not (
-        final_host == "avito.ru"
-        or final_host.endswith(".avito.ru")
-        or final_host == "avito.st"
-        or final_host.endswith(".avito.st")
-    ):
-        return None
 
     content_type = response.headers.get("Content-Type", "")
 
     if not content_type.startswith("image/"):
-        return None
+        raise ValueError(
+            f"Сайт вернул не фотографию: {content_type}"
+        )
 
-    data = response.raw.read(8 * 1024 * 1024 + 1)
+    if len(response.content) > 8 * 1024 * 1024:
+        raise ValueError("Фотография слишком большая")
 
-    if len(data) > 8 * 1024 * 1024:
-        return None
-
-    return data
+    return response.content
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Привет! Я Avito Photo Bot 📸\n\n"
-        "Отправляй фотографии для обработки "
-        "или ссылку на объявление Авито."
-    )
-
-
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Фотография получена! 📸\n"
-        "Обработку фотографий добавим следующим этапом."
+        "Отправь ссылку на объявление Авито."
     )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
-    match = AVITO_PATTERN.search(text)
+    match = AVITO_PATTERN.search(update.message.text or "")
 
     if not match:
         await update.message.reply_text(
-            "Отправь ссылку на объявление Авито "
-            "или фотографию."
+            "Отправь ссылку на объявление Авито."
         )
         return
 
     url = match.group(0).rstrip(".,!?)")
 
-    if not is_avito_url(url):
-        await update.message.reply_text("Это не ссылка на Авито.")
-        return
-
     message = await update.message.reply_text(
-        "🔍 Получил ссылку!\n"
-        "Ищу фотографии в объявлении..."
+        "🔍 Ищу фотографии объявления..."
     )
 
     try:
-        images = await asyncio.to_thread(get_avito_images, url)
+        images = await asyncio.to_thread(get_images, url)
 
         if not images:
             await message.edit_text(
-                "Не удалось найти фотографии.\n\n"
-                "Возможно, Авито ограничило автоматический доступ "
-                "к странице или фотографии загружаются динамически."
+                "❌ Фотографии не найдены.\n"
+                "Возможно, Авито блокирует автоматический доступ "
+                "или загружает изображения динамически."
             )
             return
 
-        await message.edit_text(
-            f"✅ Нашёл фотографий: {len(images)}.\n"
-            "Скачиваю..."
-        )
-
         sent = 0
+        errors = []
+
+        await message.edit_text(
+            f"Найдено фотографий: {len(images)}.\n"
+            "Начинаю скачивание..."
+        )
 
         for image_url in images:
             try:
                 data = await asyncio.to_thread(
-                    download_image,
-                    image_url
+                    download_image, image_url
                 )
-
-                if not data:
-                    continue
 
                 photo = BytesIO(data)
                 photo.name = "avito_photo.jpg"
 
-                await update.message.reply_photo(
-                    photo=photo
-                )
-
+                await update.message.reply_photo(photo=photo)
                 sent += 1
 
-            except Exception:
-                logger.exception("Ошибка скачивания фотографии")
+            except Exception as error:
+                logger.exception("Ошибка фотографии")
+                errors.append(str(error)[:150])
 
-        await message.edit_text(
+        result = (
             f"Готово! 📸\n"
             f"Найдено: {len(images)}\n"
             f"Отправлено: {sent}"
         )
 
-    except requests.RequestException:
-        logger.exception("Ошибка получения объявления")
+        if errors:
+            result += "\n\nОшибки:\n" + "\n".join(errors[:3])
+
+        await message.edit_text(result)
+
+    except Exception as error:
+        logger.exception("Ошибка обработки объявления")
 
         await message.edit_text(
-            "❌ Не удалось открыть объявление Авито.\n"
-            "Возможно, сайт ограничил запросы бота."
-        )
-
-    except Exception:
-        logger.exception("Неизвестная ошибка")
-
-        await message.edit_text(
-            "Произошла ошибка при обработке ссылки."
+            f"❌ Ошибка: {str(error)[:300]}"
         )
 
 
@@ -265,7 +206,6 @@ def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
@@ -279,3 +219,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
