@@ -3,11 +3,14 @@ import os
 import re
 import json
 import logging
+import asyncio
 from io import BytesIO
 from urllib.parse import urlparse
 
 import requests
-from PIL import Image, ImageOps, ImageStat
+from bs4 import BeautifulSoup
+from PIL import Image, ImageOps, ImageFilter
+
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -17,171 +20,261 @@ from telegram.ext import (
     filters,
 )
 
-logging.basicConfig(level=logging.INFO)
-TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
 }
 
 
 def is_avito_url(url):
-    host = (urlparse(url).hostname or "").lower()
-    return host == "avito.ru" or host.endswith(".avito.ru")
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return host == "avito.ru" or host.endswith(".avito.ru")
+    except Exception:
+        return False
 
 
-def collect_json_images(data, result):
+def is_avito_image(url):
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return (
+            host.endswith(".avito.st")
+            or host == "avito.st"
+            or host.endswith(".avito.ru")
+            or host == "avito.ru"
+        )
+    except Exception:
+        return False
+
+
+def add_image(result, url):
+    if not isinstance(url, str):
+        return
+
+    url = url.strip().replace("\\u002F", "/").replace("\\/", "/")
+
+    if url.startswith("//"):
+        url = "https:" + url
+
+    if not url.startswith("https://"):
+        return
+
+    if not is_avito_image(url):
+        return
+
+    if url not in result:
+        result.append(url)
+
+
+def extract_json_images(data, result):
+    """
+    Ищем изображения только в структурированных данных объявления.
+    Не сканируем обычные теги img: там часто находятся рекомендации.
+    """
     if isinstance(data, dict):
-        image = data.get("image")
+        for key, value in data.items():
+            key_lower = str(key).lower()
 
-        if isinstance(image, str):
-            result.append(image)
-        elif isinstance(image, list):
-            result.extend(x for x in image if isinstance(x, str))
+            if key_lower in (
+                "image",
+                "images",
+                "imageurl",
+                "image_url",
+                "src",
+                "url",
+            ):
+                if isinstance(value, str):
+                    add_image(result, value)
 
-        for value in data.values():
-            collect_json_images(value, result)
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, str):
+                            add_image(result, item)
+                        elif isinstance(item, dict):
+                            for subkey in ("url", "src", "image", "imageUrl"):
+                                if subkey in item:
+                                    add_image(result, item[subkey])
+
+                elif isinstance(value, dict):
+                    for subkey in ("url", "src", "image", "imageUrl"):
+                        if subkey in value:
+                            add_image(result, value[subkey])
+
+            extract_json_images(value, result)
 
     elif isinstance(data, list):
         for item in data:
-            collect_json_images(item, result)
+            extract_json_images(item, result)
 
 
-def get_image_urls(page_url):
-    response = requests.get(page_url, headers=HEADERS, timeout=20)
+def get_avito_images(url):
+    response = requests.get(
+        url,
+        headers=HEADERS,
+        timeout=25,
+        allow_redirects=True
+    )
 
     if response.status_code == 429:
-        raise Exception("Авито временно ограничило запросы (ошибка 429).")
+        raise Exception(
+            "Авито временно ограничило запросы (HTTP 429). "
+            "Попробуй позже."
+        )
 
     response.raise_for_status()
 
-    from bs4 import BeautifulSoup
     soup = BeautifulSoup(response.text, "html.parser")
-    urls = []
+    result = []
 
-    for tag in soup.find_all("meta"):
-        if tag.get("property") == "og:image" or tag.get("name") == "twitter:image":
-            value = tag.get("content")
-            if value:
-                urls.append(value)
-
-    for script in soup.find_all("script", type="application/ld+json"):
+    # 1. Структурированные данные JSON-LD
+    for script in soup.find_all(
+        "script",
+        attrs={"type": "application/ld+json"}
+    ):
         try:
             data = json.loads(script.string or script.get_text())
-            collect_json_images(data, urls)
+            extract_json_images(data, result)
         except Exception:
-            pass
+            continue
 
-    matches = re.findall(
-        r'https?://[^"\'\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"\'\s<>]*)?',
-        response.text,
-        re.IGNORECASE
-    )
-    urls.extend(matches)
+    # 2. Данные страницы, содержащие JSON
+    for script in soup.find_all("script"):
+        content = script.string or script.get_text()
 
-    result = []
-    seen = set()
+        if not content or len(content) > 5_000_000:
+            continue
 
-    for url in urls:
-        url = url.replace("\\u002F", "/").replace("\\/", "/")
-        if url.startswith("//"):
-            url = "https:" + url
+        # Ищем только JSON-объекты с данными изображения.
+        # Обычные HTML-картинки и ссылки рекомендаций не собираем.
+        try:
+            match = re.search(
+                r'<escape>(?:window\\.__initialData__|window\\.__PRELOADED_STATE__|window\\.__data__)\s*=\s*(\{.*?\});?</escape>',
+                content,
+                re.DOTALL
+            )
+            if match:
+                data = json.loads(match.group(1))
+                extract_json_images(data, result)
+        except Exception:
+            continue
 
-        if url.startswith("https://") and url not in seen:
-            seen.add(url)
-            result.append(url)
+    # 3. Open Graph — только как запасной вариант,
+    # если структурированные данные не дали фотографий.
+    if not result:
+        tag = soup.find("meta", property="og:image")
+        if tag:
+            add_image(result, tag.get("content", ""))
 
+    # Убираем дубликаты и ограничиваем число изображений
     return result[:20]
 
 
 def download_image(url):
-    host = (urlparse(url).hostname or "").lower()
-
-    if not url.startswith("https://") or not host:
+    if not is_avito_image(url):
         return None
 
     response = requests.get(
-        url, headers=HEADERS, timeout=20, stream=True
+        url,
+        headers=HEADERS,
+        timeout=20
     )
+
     response.raise_for_status()
 
-    if not response.headers.get("Content-Type", "").startswith("image/"):
+    content_type = response.headers.get("Content-Type", "")
+    if not content_type.startswith("image/"):
         return None
 
-    data = response.content
-
-    if len(data) > 10 * 1024 * 1024:
+    if len(response.content) > 10 * 1024 * 1024:
         return None
 
-    return data
+    return response.content
 
 
-def find_photo_area(image):
-    image = image.convert("RGB")
+def remove_black_borders(image):
+    image = ImageOps.exif_transpose(image).convert("RGB")
     width, height = image.size
-    row_values = []
 
-    for y in range(height):
-        sample = image.crop(
-            (0, y, width, y + 1)
-        ).resize((80, 1))
+    pixels = image.load()
 
-        stat = ImageStat.Stat(sample)
-        brightness = sum(stat.mean) / 3
-        contrast = sum(stat.stddev) / 3
+    top = 0
+    bottom = height - 1
+    left = 0
+    right = width - 1
 
-        row_values.append(brightness > 22 and contrast > 9)
+    def dark_row(y):
+        step = max(1, width // 100)
+        count = 0
+        total = 0
+        for x in range(0, width, step):
+            total += 1
+            r, g, b = pixels[x, y]
+            if r < 25 and g < 25 and b < 25:
+                count += 1
+        return count / max(total, 1) > 0.98
 
-    segments = []
-    start = None
+    def dark_col(x):
+        step = max(1, height // 100)
+        count = 0
+        total = 0
+        for y in range(0, height, step):
+            total += 1
+            r, g, b = pixels[x, y]
+            if r < 25 and g < 25 and b < 25:
+                count += 1
+        return count / max(total, 1) > 0.98
 
-    for y, active in enumerate(row_values):
-        if active and start is None:
-            start = y
-        elif not active and start is not None:
-            if y - start > height * 0.12:
-                segments.append((start, y))
-            start = None
+    while top < height // 5 and dark_row(top):
+        top += 1
 
-    if start is not None and height - start > height * 0.12:
-        segments.append((start, height))
+    while bottom > height * 4 // 5 and dark_row(bottom):
+        bottom -= 1
 
-    if not segments:
-        return image
+    while left < width // 5 and dark_col(left):
+        left += 1
 
-    top, bottom = max(
-        segments,
-        key=lambda x: x[1] - x[0]
-    )
+    while right > width * 4 // 5 and dark_col(right):
+        right -= 1
 
-    if bottom - top < height * 0.25:
-        return image
+    if right > left and bottom > top:
+        image = image.crop((left, top, right + 1, bottom + 1))
 
-    return image.crop((0, top, width, bottom))
+    return image
 
 
 def process_image(data):
     image = Image.open(BytesIO(data))
-    image = ImageOps.exif_transpose(image).convert("RGB")
+    image = remove_black_borders(image)
 
-    image = find_photo_area(image)
+    target_size = (1200, 1500)
 
-    width, height = image.size
+    background = ImageOps.fit(
+        image,
+        target_size,
+        method=Image.Resampling.LANCZOS
+    ).filter(ImageFilter.GaussianBlur(28))
 
-    # Немного подрезаем правый и нижний края
-    crop_right = int(width * 0.04)
-    crop_bottom = int(height * 0.09)
+    foreground = ImageOps.contain(
+        image,
+        target_size,
+        method=Image.Resampling.LANCZOS
+    )
 
-    if width - crop_right > 100 and height - crop_bottom > 100:
-        image = image.crop((
-            0,
-            0,
-            width - crop_right,
-            height - crop_bottom
-        ))
+    x = (target_size[0] - foreground.width) // 2
+    y = (target_size[1] - foreground.height) // 2
+
+    background.paste(foreground, (x, y))
 
     output = BytesIO()
-    image.save(output, format="JPEG", quality=95, optimize=True)
+    background.save(output, format="JPEG", quality=94)
     output.seek(0)
 
     return output
@@ -189,92 +282,97 @@ def process_image(data):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Пришли ссылку на объявление Авито или скриншот с фотографией."
+        "Привет! Отправь фотографию товара или ссылку на объявление Авито."
     )
-
-
-async def send_processed(update, data):
-    processed = process_image(data)
-    await update.message.reply_photo(photo=processed)
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         photo = update.message.photo[-1]
-        file = await context.bot.get_file(photo.file_id)
+        telegram_file = await photo.get_file()
+        data = await telegram_file.download_as_bytearray()
 
-        buffer = BytesIO()
-        await file.download_to_memory(buffer)
+        processed = await asyncio.to_thread(process_image, bytes(data))
 
-        await send_processed(update, buffer.getvalue())
-
-    except Exception as error:
-        logging.exception(error)
-        await update.message.reply_text(
-            "Не получилось обработать фотографию."
+        await update.message.reply_photo(
+            photo=processed,
+            caption="Фото обработано!"
         )
+
+    except Exception:
+        logging.exception("Ошибка обработки фото")
+        await update.message.reply_text("Не получилось обработать фотографию.")
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text or ""
-    match = re.search(r"https?://\S+", text)
+
+    match = re.search(
+        r"https?://(?:www\.)?avito\.ru/[^\s]+",
+        text
+    )
 
     if not match:
-        await update.message.reply_text("Пришли ссылку на объявление Авито.")
+        await update.message.reply_text(
+            "Отправь фотографию или ссылку на объявление Авито."
+        )
         return
 
     url = match.group(0).rstrip(".,!?)")
 
     if not is_avito_url(url):
-        await update.message.reply_text("Это не ссылка на Авито.")
+        await update.message.reply_text("Это не ссылка Авито.")
         return
 
-    await update.message.reply_text("Ищу фотографии объявления...")
+    status = await update.message.reply_text(
+        "Ищу фотографии объявления..."
+    )
 
     try:
-        urls = get_image_urls(url)
+        images = await asyncio.to_thread(get_avito_images, url)
 
-        if not urls:
-            await update.message.reply_text(
-                "Не удалось найти фотографии на странице Авито."
+        if not images:
+            await status.edit_text(
+                "Не удалось найти фотографии самого объявления. "
+                "Авито могло не передать данные галереи."
             )
             return
 
         sent = 0
 
-        for image_url in urls:
+        for image_url in images:
             try:
-                data = download_image(image_url)
+                data = await asyncio.to_thread(download_image, image_url)
 
                 if not data:
                     continue
 
-                processed = process_image(data)
+                processed = await asyncio.to_thread(process_image, data)
+
                 await update.message.reply_photo(photo=processed)
                 sent += 1
 
             except Exception:
-                logging.exception("Ошибка загрузки фотографии")
+                logging.exception("Не удалось загрузить изображение")
 
-        if sent == 0:
-            await update.message.reply_text(
-                "Авито не позволило получить фотографии. Попробуй позже."
-            )
-        else:
-            await update.message.reply_text(
-                f"Готово! Обработано фотографий: {sent}"
-            )
+        await status.edit_text(
+            f"Готово! Обработано фотографий: {sent} из {len(images)}."
+            if sent
+            else "Фотографии найдены, но скачать их не удалось."
+        )
 
     except Exception as error:
-        logging.exception(error)
-        await update.message.reply_text(str(error))
+        logging.exception("Ошибка получения фотографий")
+        await status.edit_text(
+            f"Не удалось получить фотографии: {error}"
+        )
 
 
 def main():
-    if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в Railway Variables")
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN в переменных Railway")
 
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
@@ -282,6 +380,7 @@ def main():
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
     )
 
+    logging.info("Бот запущен")
     app.run_polling()
 
 
