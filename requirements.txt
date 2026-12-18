@@ -1,0 +1,4 @@
+python-telegram-bot==21.10
+Pillow==11.1.0
+requests==2.32.3
+beautifulsoup4==4.13.3
