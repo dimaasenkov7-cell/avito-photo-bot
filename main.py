@@ -48,21 +48,15 @@ def collect_json_images(data, result):
 
 
 def get_image_urls(page_url):
-    response = requests.get(
-        page_url,
-        headers=HEADERS,
-        timeout=20
-    )
+    response = requests.get(page_url, headers=HEADERS, timeout=20)
 
     if response.status_code == 429:
         raise Exception("Авито временно ограничило запросы (ошибка 429).")
 
     response.raise_for_status()
-    html = response.text
 
     from bs4 import BeautifulSoup
-    soup = BeautifulSoup(html, "html.parser")
-
+    soup = BeautifulSoup(response.text, "html.parser")
     urls = []
 
     for tag in soup.find_all("meta"):
@@ -80,7 +74,7 @@ def get_image_urls(page_url):
 
     matches = re.findall(
         r'https?://[^"\'\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"\'\s<>]*)?',
-        html,
+        response.text,
         re.IGNORECASE
     )
     urls.extend(matches)
@@ -90,7 +84,6 @@ def get_image_urls(page_url):
 
     for url in urls:
         url = url.replace("\\u002F", "/").replace("\\/", "/")
-
         if url.startswith("//"):
             url = "https:" + url
 
@@ -108,17 +101,11 @@ def download_image(url):
         return None
 
     response = requests.get(
-        url,
-        headers=HEADERS,
-        timeout=20,
-        stream=True
+        url, headers=HEADERS, timeout=20, stream=True
     )
-
     response.raise_for_status()
 
-    content_type = response.headers.get("Content-Type", "")
-
-    if not content_type.startswith("image/"):
+    if not response.headers.get("Content-Type", "").startswith("image/"):
         return None
 
     data = response.content
@@ -132,7 +119,6 @@ def download_image(url):
 def find_photo_area(image):
     image = image.convert("RGB")
     width, height = image.size
-
     row_values = []
 
     for y in range(height):
@@ -144,9 +130,7 @@ def find_photo_area(image):
         brightness = sum(stat.mean) / 3
         contrast = sum(stat.stddev) / 3
 
-        row_values.append(
-            brightness > 22 and contrast > 9
-        )
+        row_values.append(brightness > 22 and contrast > 9)
 
     segments = []
     start = None
@@ -184,9 +168,9 @@ def process_image(data):
 
     width, height = image.size
 
-    # Увеличенная обрезка правого и нижнего краёв
+    # Немного подрезаем правый и нижний края
     crop_right = int(width * 0.04)
-    crop_bottom = int(height * 0.04)
+    crop_bottom = int(height * 0.09)
 
     if width - crop_right > 100 and height - crop_bottom > 100:
         image = image.crop((
@@ -197,12 +181,7 @@ def process_image(data):
         ))
 
     output = BytesIO()
-    image.save(
-        output,
-        format="JPEG",
-        quality=95,
-        optimize=True
-    )
+    image.save(output, format="JPEG", quality=95, optimize=True)
     output.seek(0)
 
     return output
@@ -241,9 +220,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     match = re.search(r"https?://\S+", text)
 
     if not match:
-        await update.message.reply_text(
-            "Пришли ссылку на объявление Авито."
-        )
+        await update.message.reply_text("Пришли ссылку на объявление Авито.")
         return
 
     url = match.group(0).rstrip(".,!?)")
@@ -252,9 +229,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Это не ссылка на Авито.")
         return
 
-    await update.message.reply_text(
-        "Ищу фотографии объявления..."
-    )
+    await update.message.reply_text("Ищу фотографии объявления...")
 
     try:
         urls = get_image_urls(url)
@@ -275,21 +250,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     continue
 
                 processed = process_image(data)
-
-                await update.message.reply_photo(
-                    photo=processed
-                )
+                await update.message.reply_photo(photo=processed)
                 sent += 1
 
             except Exception:
-                logging.exception(
-                    "Ошибка загрузки фотографии"
-                )
+                logging.exception("Ошибка загрузки фотографии")
 
         if sent == 0:
             await update.message.reply_text(
-                "Авито не позволило получить фотографии. "
-                "Попробуй позже или отправь скриншот."
+                "Авито не позволило получить фотографии. Попробуй позже."
             )
         else:
             await update.message.reply_text(
@@ -303,21 +272,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not TOKEN:
-        raise RuntimeError(
-            "Не задан BOT_TOKEN в Railway Variables"
-        )
+        raise RuntimeError("Не задан BOT_TOKEN в Railway Variables")
 
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(
-        MessageHandler(filters.PHOTO, handle_photo)
-    )
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            handle_text
-        )
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
     )
 
     app.run_polling()
