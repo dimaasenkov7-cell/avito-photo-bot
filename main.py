@@ -163,7 +163,7 @@ def find_photo_area(image):
     return image.crop((0, top, width, bottom))
 
 
-# СТАРАЯ ОБРЕЗКА — ОСТАВЛЕНА БЕЗ ИЗМЕНЕНИЙ
+# СТАРАЯ ОБРЕЗКА
 def process_image(data):
     image = Image.open(BytesIO(data))
     image = ImageOps.exif_transpose(image).convert("RGB")
@@ -190,7 +190,7 @@ def process_image(data):
     return output
 
 
-# НОВАЯ AI-ФУНКЦИЯ: ЗАМЕНА ФОНА
+# AI-ФУНКЦИЯ: ЗАМЕНА ФОНА
 def change_background(data):
     if not OPENAI_API_KEY:
         raise Exception("Не задан OPENAI_API_KEY в Railway Variables.")
@@ -245,13 +245,37 @@ def change_background(data):
     return output
 
 
+# НОВАЯ КОМАНДА: ТАБЛИЦА РАЗМЕРОВ
+async def setka_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    table = (
+        "📏 СЕТКА РАЗМЕРОВ ОБУВИ\n\n"
+        "Длина стельки — размер\n\n"
+        "22,5 см — 35\n"
+        "23 см — 36\n"
+        "23,5 см — 37\n"
+        "24 см — 38\n"
+        "24,5 см — 39\n"
+        "25 см — 40\n"
+        "26 см — 41\n"
+        "26,5 см — 42\n"
+        "27,5 см — 43\n"
+        "28 см — 44\n"
+        "29 см — 45\n"
+        "29,5 см — 46\n\n"
+        "⚠️ Длина стельки может отличаться в зависимости от модели."
+    )
+
+    await update.message.reply_text(table)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Привет! Я умею:\n\n"
         "1. Обрезать фотографии — просто отправь фото.\n"
         "2. Менять фон через ИИ — отправь команду /background, "
         "а затем фотографию.\n"
-        "3. Обрабатывать ссылки на Авито."
+        "3. Обрабатывать ссылки на Авито.\n"
+        "4. Показывать размерную сетку — команда /setka."
     )
 
 
@@ -368,7 +392,9 @@ def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("setka", setka_command))
     app.add_handler(CommandHandler("background", background_command))
+
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
@@ -379,3 +405,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
